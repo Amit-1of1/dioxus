@@ -15,6 +15,7 @@ use std::pin::Pin;
 use std::result;
 use std::{rc::Rc, str::FromStr};
 use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::history::WebHistory;
@@ -123,7 +124,12 @@ impl Document for WebDocument {
     fn set_title(&self, title: String) {
         let myself = self.clone();
         queue_effect(move || {
-            myself.eval(format!("document.title = {title:?};"));
+            // Set the title directly instead of through `eval`, so it works on pages whose
+            // Content-Security-Policy does not allow 'unsafe-eval'.
+            match web_sys::window().and_then(|w| w.document()) {
+                Some(document) => document.set_title(&title),
+                None => _ = myself.eval(format!("document.title = {title:?};")),
+            }
         });
     }
 
@@ -197,6 +203,13 @@ const PROMISE_WRAPPER: &str = r#"
 type NextPoll = Pin<Box<dyn Future<Output = Result<serde_json::Value, EvalError>>>>;
 
 /// Represents a web-target's JavaScript evaluator.
+fn new_function(args: &str, body: &str) -> Result<Function, JsValue> {
+    let constructor: Function = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("Function"))?
+        .dyn_into()?;
+    let arguments = js_sys::Array::of2(&JsValue::from_str(args), &JsValue::from_str(body));
+    js_sys::Reflect::construct(&constructor, &arguments)?.dyn_into()
+}
+
 struct WebEvaluator {
     channels: WeakDioxusChannel,
     next_future: Option<NextPoll>,
@@ -217,7 +230,11 @@ impl WebEvaluator {
         // Wrap the evaluated JS in a promise so that wasm can continue running (send/receive data from js)
         let code = PROMISE_WRAPPER.replace("{JS_CODE}", &js);
 
-        let result = match Function::new_with_args("dioxus", &code).call1(&JsValue::NULL, &channels)
+        // `Function::new_with_args` throws (and the throw aborts the wasm module) when the page's
+        // Content-Security-Policy forbids 'unsafe-eval'. Build the function through
+        // `Reflect::construct`, which reports that as an error, so a blocked eval fails on its
+        // own instead of taking the whole app down.
+        let result = match new_function("dioxus", &code).and_then(|f| f.call1(&JsValue::NULL, &channels))
         {
             Ok(result) => {
                 let future = js_sys::Promise::resolve(&result);
